@@ -322,7 +322,11 @@ class QueryDataset(data.Dataset):
                 continue
             cur_info = {}
             cur_info["num_tables"] = len(node)
-            cur_info["dataset_idx"] = dataset_qidx + node_idx
+            # position among the *kept* rows, not node_idx: with a
+            # subplan_mask / max_num_tables filter node_idx skips ahead and
+            # would overrun into the next query's rows (adv weights index
+            # by this).
+            cur_info["dataset_idx"] = dataset_qidx + len(sample_info)
             cur_info["query_idx"] = query_idx
             cur_info["node"] = str(node)
             sample_info.append(cur_info)
@@ -445,7 +449,8 @@ class QueryDataset(data.Dataset):
 
             cur_info = {}
             cur_info["num_tables"] = len(node)
-            cur_info["dataset_idx"] = dataset_qidx + node_idx
+            # kept-row position; see _get_sample_info
+            cur_info["dataset_idx"] = dataset_qidx + len(sample_info)
             cur_info["query_idx"] = query_idx
             cur_info["node"] = str(node)
             sample_info.append(cur_info)

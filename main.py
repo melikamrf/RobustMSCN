@@ -800,7 +800,7 @@ def split_queries_for_discriminator(target_queries, holdout_fraction=0.5, random
 
 
 def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
-        train_seed=DEFAULT_TRAIN_SEED):
+        train_seed=DEFAULT_TRAIN_SEED, subplan_mask=None, max_num_tables=-1):
     """
     Optionally train discriminator and return:
       1. adversarial source weights for training
@@ -838,6 +838,22 @@ def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
     else:
         mscn_evalqs = []
         mscn_eval_qdirs = []
+
+    if args.disc_model == "logreg":
+        from logreg_discriminator import run_logreg_discriminator
+        main_logger.info("Starting logistic-regression domain discriminator...")
+        start_disc_time = time.time()
+        # same within-pool dedup the source gets from --remove_duplicate_subqueries
+        target_mask = remove_duplicate_subqueries(disc_targetqs,
+                split_name="disc_target")[0] if args.dedup_disc_target else None
+        disc_weights = run_logreg_discriminator(
+            trainqs, disc_targetqs, featurizer,
+            os.path.join(args.result_dir, "domain_discriminator"),
+            subplan_mask=subplan_mask, max_num_tables=max_num_tables,
+            seed=train_seed, target_subplan_mask=target_mask,
+        )
+        main_logger.info(f"LogReg discriminator done in {time.time() - start_disc_time:.2f} seconds")
+        return disc_weights, mscn_evalqs, mscn_eval_qdirs
 
     from discriminator import train_discriminator, save_discriminator_outputs
 
@@ -1245,9 +1261,13 @@ def eval_alg(alg, eval_funcs, qreps, cfg,
     # featurizes ~all subplans -> OOM. The later _filter_ests_by_mask call
     # then becomes a no-op (ests already only contain masked nodes).
     # Note: this returns estimates only for masked subplans, which is what
-    # per-subquery eval fns (e.g. qerr) need; plan-cost (ppc) eval, which
-    # needs every node, is not compatible with a masked eval set.
-    ests = alg.test(qreps, subplan_mask=subplan_mask)
+    # per-subquery eval fns (e.g. qerr) need. Plan-cost style fns (ppc) need
+    # every node to build a plan, so when one is requested every subplan is
+    # predicted; the per-subquery fns and the cardinality CSV still only see
+    # the masked (e.g. deduped) ones via _filter_ests_by_mask below.
+    needs_all_nodes = subplan_mask is not None and any(
+        type(f).__name__ not in _PER_SUBQUERY_EVAL_FUNCS for f in eval_funcs)
+    ests = alg.test(qreps, subplan_mask=None if needs_all_nodes else subplan_mask)
     rdir = None
     if args.result_dir is not None:
         rdir = os.path.join(args.result_dir, exp_name)
@@ -1278,7 +1298,8 @@ def eval_alg(alg, eval_funcs, qreps, cfg,
         masked_ests = ests
 
     for efunc in eval_funcs:
-        if "plan" in str(efunc).lower() and "train" in qreps[0]["template_name"]:
+        if "plan" in str(efunc).lower() and "train" in qreps[0]["template_name"] \
+                and not args.plan_eval_train_workload:
             print("skipping _train_ workload plan cost eval")
             continue
 
@@ -1694,6 +1715,9 @@ def main():
             eval_qdirs=eval_qdirs,
             featurizer=featurizer,
             train_seed=train_seed,
+            # same rows MSCN trains on, so weights line up with dataset_idx
+            subplan_mask=train_subplan_mask,
+            max_num_tables=getattr(alg, "max_num_tables", -1),
         )
 
     if args.load_model is not None:
@@ -1991,12 +2015,27 @@ def read_flags():
     parser.add_argument("--skip_train_eval", type=int, required=False,
             default=0,
             help="Set to 1 to skip scoring the train split at the end.")
+    parser.add_argument("--plan_eval_train_workload", type=int, required=False,
+            default=0,
+            help="Set to 1 to run plan-cost evals (ppc) on splits drawn from a "
+                 "*train* query folder too, e.g. the joblight_train test split; "
+                 "by default they are skipped there.")
     parser.add_argument("--disc_holdout_frac", type=float, required=False,
             default=0.5,
             help="Fraction of target/eval queries held out for MSCN evaluation")
     parser.add_argument("--use_discriminator", type=int, required=False,
             default=0,
             help="Set to 1 to train/use discriminator weights, 0 for uniform weights")
+    parser.add_argument("--disc_model", type=str, required=False,
+            default="logreg", choices=["logreg", "mlp"],
+            help="Importance-weighting classifier: logreg (pooled features, "
+                 "also reports PAD) or mlp (old discriminator.py path; "
+                 "--disc_epochs/--disc_lr/--disc_batch_size apply to it only)")
+    parser.add_argument("--dedup_disc_target", type=int, required=False,
+            default=0,
+            help="Set to 1 to drop duplicate subqueries within the "
+                 "discriminator's target pool (the source analogue is "
+                 "--remove_duplicate_subqueries). logreg only.")
     parser.add_argument("--disc_epochs", type=int, required=False,
             default=10)
     parser.add_argument("--disc_batch_size", type=int, required=False,
