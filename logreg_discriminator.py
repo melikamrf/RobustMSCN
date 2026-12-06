@@ -83,14 +83,19 @@ def _ess(w):
 
 
 def run_logreg_discriminator(source_queries, target_queries, featurizer,
-        out_dir, subplan_mask=None, max_num_tables=-1, seed=0):
-    """Returns weights aligned with the MSCN training rows (mean 1)."""
+        out_dir, subplan_mask=None, max_num_tables=-1, seed=0,
+        target_subplan_mask=None):
+    """
+    Returns weights aligned with the MSCN training rows (mean 1).
+    subplan_mask: the MSCN training mask (source rows must match it).
+    target_subplan_mask: optional mask for the target pool, e.g. dedup.
+    """
     os.makedirs(out_dir, exist_ok=True)
 
     X_src, src_qid, src_info = pooled_features(source_queries, featurizer,
             subplan_mask=subplan_mask, max_num_tables=max_num_tables)
     X_tgt, tgt_qid, _ = pooled_features(target_queries, featurizer,
-            max_num_tables=max_num_tables)
+            subplan_mask=target_subplan_mask, max_num_tables=max_num_tables)
     X = np.concatenate([X_src, X_tgt])
     d = np.concatenate([np.zeros(len(X_src), int), np.ones(len(X_tgt), int)])
     # target query ids shifted past the source ones so no group spans both pools
