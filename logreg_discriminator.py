@@ -13,6 +13,12 @@ disc-target subplans, label 1), so they describe the same workload pair:
 class_weight='balanced' makes the pool sizes drop out, so p / (1 - p) is the
 density ratio p_target(x) / p_source(x) directly. Cross-validation is used
 only to pick C (grouped by query, scored by balanced log-loss).
+
+Baselines (optional): the same procedure, C selection included, run with the
+val / test split as the target pool instead. Those splits come from the
+source workload, so their PAD / ESS show what this procedure reports when
+there is no real shift. Diagnostics only -- training uses the disc-target
+weights. summary.csv lines all pairs up.
 """
 import json
 import logging
@@ -82,25 +88,18 @@ def _ess(w):
     return float(w.sum() ** 2 / (w ** 2).sum())
 
 
-def run_logreg_discriminator(source_queries, target_queries, featurizer,
-        out_dir, subplan_mask=None, max_num_tables=-1, seed=0,
-        target_subplan_mask=None):
+def score_pair(name, X_src, src_qid, src_info, X_tgt, tgt_qid, out_dir, seed=0):
     """
-    Returns weights aligned with the MSCN training rows (mean 1).
-    subplan_mask: the MSCN training mask (source rows must match it).
-    target_subplan_mask: optional mask for the target pool, e.g. dedup.
+    C selection, PAD (fit B), weights (fit A) and diagnostics for one
+    source/target pair; writes pad.json, weights_diagnostics.json and
+    source_weights.csv to out_dir. Returns (weights with mean 1, summary row).
     """
     os.makedirs(out_dir, exist_ok=True)
-
-    X_src, src_qid, src_info = pooled_features(source_queries, featurizer,
-            subplan_mask=subplan_mask, max_num_tables=max_num_tables)
-    X_tgt, tgt_qid, _ = pooled_features(target_queries, featurizer,
-            subplan_mask=target_subplan_mask, max_num_tables=max_num_tables)
     X = np.concatenate([X_src, X_tgt])
     d = np.concatenate([np.zeros(len(X_src), int), np.ones(len(X_tgt), int)])
     # target query ids shifted past the source ones so no group spans both pools
     g = np.concatenate([src_qid, tgt_qid + src_qid.max() + 1])
-    logger.info(f"LogReg discriminator: {len(X_src)} source subplans "
+    logger.info(f"[{name}] LogReg discriminator: {len(X_src)} source subplans "
             f"({len(np.unique(src_qid))} queries), {len(X_tgt)} target subplans "
             f"({len(np.unique(tgt_qid))} queries), {X.shape[1]} pooled features")
 
@@ -114,9 +113,9 @@ def run_logreg_discriminator(source_queries, target_queries, featurizer,
             losses.append(log_loss(d[te], p, labels=[0, 1],
                     sample_weight=compute_sample_weight("balanced", d[te])))
         cv_loss[C] = float(np.mean(losses))
-        logger.info(f"  C={C:g}: balanced log-loss {cv_loss[C]:.4f}")
+        logger.info(f"[{name}]   C={C:g}: balanced log-loss {cv_loss[C]:.4f}")
     C = min(cv_loss, key=cv_loss.get)
-    logger.info(f"Chosen C={C:g}")
+    logger.info(f"[{name}] Chosen C={C:g}")
 
     # fit B -> PAD: split each pool's queries in half separately
     pads, errs = [], []
@@ -132,7 +131,7 @@ def run_logreg_discriminator(source_queries, target_queries, featurizer,
         pads.append(float(2 * (1 - 2 * err)))
     pad = {"C": C, "pads": pads, "errors": errs, "median": float(np.median(pads)),
             "min": float(min(pads)), "max": float(max(pads))}
-    logger.info(f"PAD median={pad['median']:.4f} (min={pad['min']:.4f}, "
+    logger.info(f"[{name}] PAD median={pad['median']:.4f} (min={pad['min']:.4f}, "
             f"max={pad['max']:.4f}) over {len(pads)} half/half splits")
 
     # fit A -> weights: all source + all target, score every source row
@@ -163,7 +162,7 @@ def run_logreg_discriminator(source_queries, target_queries, featurizer,
         "spearman_n_source_scored": len(idx),
     }
     logger.info(
-        f"Weights: ESS {diag['ess_before_clip']:.0f} -> {diag['ess_after_clip']:.0f} "
+        f"[{name}] Weights: ESS {diag['ess_before_clip']:.0f} -> {diag['ess_after_clip']:.0f} "
         f"of {len(w)} ({diag['ess_frac_before_clip']:.3f} -> "
         f"{diag['ess_frac_after_clip']:.3f}) after clipping at p99={cap:.4f}; "
         f"max/median {diag['max_over_median_before_clip']:.2f} -> "
@@ -179,5 +178,47 @@ def run_logreg_discriminator(source_queries, target_queries, featurizer,
         "query_idx": src_qid, "node": [i["node"] for i in src_info],
         "p_target": p, "w_raw": w_raw, "w": w,
     }).to_csv(os.path.join(out_dir, "source_weights.csv"), index=False)
-    logger.info(f"Saved pad.json, weights_diagnostics.json, source_weights.csv to {out_dir}")
-    return w.astype(np.float32)
+    logger.info(f"[{name}] Saved pad.json, weights_diagnostics.json, source_weights.csv to {out_dir}")
+
+    row = {"target": name, "pad_median": pad["median"], "pad_min": pad["min"],
+            "pad_max": pad["max"]}
+    row.update({k: v for k, v in diag.items() if k != "cv_balanced_log_loss"})
+    return w.astype(np.float32), row
+
+
+def run_logreg_discriminator(source_queries, target_queries, featurizer,
+        out_dir, subplan_mask=None, max_num_tables=-1, seed=0,
+        target_subplan_mask=None, baselines=None):
+    """
+    Returns weights aligned with the MSCN training rows (mean 1), from the
+    source vs disc-target pair (files in out_dir).
+    subplan_mask: the MSCN training mask (source rows must match it).
+    target_subplan_mask: optional mask for the target pool, e.g. dedup.
+    baselines: optional {name: (queries, subplan_mask)}, e.g. val / test;
+        each is scored against the same source rows into out_dir/baseline_<name>/.
+    """
+    X_src, src_qid, src_info = pooled_features(source_queries, featurizer,
+            subplan_mask=subplan_mask, max_num_tables=max_num_tables)
+    X_tgt, tgt_qid, _ = pooled_features(target_queries, featurizer,
+            subplan_mask=target_subplan_mask, max_num_tables=max_num_tables)
+    w, row = score_pair("target", X_src, src_qid, src_info, X_tgt, tgt_qid,
+            out_dir, seed=seed)
+
+    rows = [row]
+    for name, (qs, mask) in (baselines or {}).items():
+        if len(qs) == 0:
+            logger.info(f"[{name}] baseline skipped: no queries")
+            continue
+        X_b, b_qid, _ = pooled_features(qs, featurizer, subplan_mask=mask,
+                max_num_tables=max_num_tables)
+        rows.append(score_pair(name, X_src, src_qid, src_info, X_b, b_qid,
+                os.path.join(out_dir, f"baseline_{name}"), seed=seed)[1])
+
+    summary = pd.DataFrame(rows)
+    summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
+    if len(rows) > 1:
+        logger.info("Discriminator summary (target = disc-target pool; others = baselines):\n"
+                + summary[["target", "C", "n_target", "pad_median", "ess_frac_before_clip",
+                    "ess_frac_after_clip", "max_over_median_after_clip",
+                    "spearman_w_vs_neg_nn_dist"]].round(3).to_string(index=False))
+    return w

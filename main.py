@@ -800,7 +800,8 @@ def split_queries_for_discriminator(target_queries, holdout_fraction=0.5, random
 
 
 def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
-        train_seed=DEFAULT_TRAIN_SEED, subplan_mask=None, max_num_tables=-1):
+        train_seed=DEFAULT_TRAIN_SEED, subplan_mask=None, max_num_tables=-1,
+        out_dir=None, baselines=None):
     """
     Optionally train discriminator and return:
       1. adversarial source weights for training
@@ -847,10 +848,10 @@ def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
         target_mask = remove_duplicate_subqueries(disc_targetqs,
                 split_name="disc_target")[0] if args.dedup_disc_target else None
         disc_weights = run_logreg_discriminator(
-            trainqs, disc_targetqs, featurizer,
-            os.path.join(args.result_dir, "domain_discriminator"),
+            trainqs, disc_targetqs, featurizer, out_dir,
             subplan_mask=subplan_mask, max_num_tables=max_num_tables,
             seed=train_seed, target_subplan_mask=target_mask,
+            baselines=baselines,
         )
         main_logger.info(f"LogReg discriminator done in {time.time() - start_disc_time:.2f} seconds")
         return disc_weights, mscn_evalqs, mscn_eval_qdirs
@@ -877,8 +878,7 @@ def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
         f"Target predictions mean: {disc_result['target_predictions'].mean():.4f}"
     )
 
-    disc_dir = os.path.join(args.result_dir, "domain_discriminator")
-    artifact_paths = save_discriminator_outputs(disc_result, disc_dir)
+    artifact_paths = save_discriminator_outputs(disc_result, out_dir)
     main_logger.info(
         f"Saved discriminator artifacts: source_predictions={artifact_paths['source_predictions']}, "
         f"source_density_ratios={artifact_paths['source_density_ratios']}, "
@@ -1314,7 +1314,10 @@ def eval_alg(alg, eval_funcs, qreps, cfg,
                 alg_name = alg_name,
                 save_pdf_plans= cfg["eval"]["save_pdf_plans"],
                 query_dir = cfg["data"]["query_dir"],
-                result_dir = args.result_dir,
+                # this run's MSCN<id>/ folder, not the shared --result_dir:
+                # the eval CSVs are appended to, so a shared file mixed
+                # rows from different runs with nothing to tell them apart
+                result_dir = rdir,
                 use_wandb = cfg["eval"]["use_wandb"],
                 featurizer = featurizer, alg=alg)
 
@@ -1718,6 +1721,14 @@ def main():
             # same rows MSCN trains on, so weights line up with dataset_idx
             subplan_mask=train_subplan_mask,
             max_num_tables=getattr(alg, "max_num_tables", -1),
+            # inside this run's MSCN<id>/ folder, next to its plots and CSVs
+            out_dir=os.path.join(args.result_dir, alg.get_exp_name(),
+                    "domain_discriminator"),
+            # --disc_baselines: same diagnostics with val/test as the target
+            baselines={name: split for name, split in
+                    {"val": (valqs, val_subplan_mask),
+                     "test": (testqs, test_subplan_mask)}.items()
+                    if name in args.disc_baselines.split(",")},
         )
 
     if args.load_model is not None:
@@ -2036,6 +2047,13 @@ def read_flags():
             help="Set to 1 to drop duplicate subqueries within the "
                  "discriminator's target pool (the source analogue is "
                  "--remove_duplicate_subqueries). logreg only.")
+    parser.add_argument("--disc_baselines", type=str, required=False,
+            default="",
+            help="Comma-separated subset of val,test: also run the logreg "
+                 "PAD/ESS/weight diagnostics with that split as the target "
+                 "(no-shift baseline; training still uses the disc-target "
+                 "weights). Written to domain_discriminator/baseline_<split>/ "
+                 "and summary.csv. logreg only.")
     parser.add_argument("--disc_epochs", type=int, required=False,
             default=10)
     parser.add_argument("--disc_batch_size", type=int, required=False,
