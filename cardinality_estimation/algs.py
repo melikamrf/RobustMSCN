@@ -655,6 +655,17 @@ class NN(CardinalityEstimationAlg):
 
         return target_samples
 
+    def _collect_target_subplan_mask(self, kwargs):
+        """Eval subplan masks concatenated in _collect_target_queries order, or
+        None (all subplans) unless every eval group has one. Without it,
+        CSV-mode targets are featurized as full query graphs."""
+        masks = kwargs.get("eval_subplan_masks")
+        evalqs = kwargs.get("evalqs")
+        if masks is None or not evalqs or not isinstance(evalqs[0], list) \
+                or len(masks) < len(evalqs) or any(m is None for m in masks[:len(evalqs)]):
+            return None
+        return [m for gm in masks[:len(evalqs)] for m in gm]
+
     def _latent_visualization_enabled(self):
         return bool(getattr(self, "visualize_latents", False))
 
@@ -731,7 +742,7 @@ class NN(CardinalityEstimationAlg):
             collate_fn=self.collate_fn,
         )
 
-    def _setup_latent_visualization_loaders(self, target_samples=None):
+    def _setup_latent_visualization_loaders(self, target_samples=None, target_mask=None):
         self.latent_viz_source_loader = self._build_latent_visualization_loader(
             getattr(self, "trainds", None), "source")
 
@@ -743,11 +754,17 @@ class NN(CardinalityEstimationAlg):
 
         target_ds = getattr(self, "targetds", None)
         if target_ds is None and target_samples is not None and len(target_samples) > 0:
+            print("Latent viz/MMD target: {} queries, {} subplans{}".format(
+                len(target_samples),
+                sum(len(m) for m in target_mask) if target_mask is not None
+                else sum(len(q["subset_graph"]) - 1 for q in target_samples),
+                " (eval subplan masks)" if target_mask is not None else " (no mask)"))
             target_ds = self.init_dataset(
                 target_samples,
                 self.load_query_together,
                 max_num_tables=self.max_num_tables,
                 load_padded_mscn_feats=self.load_padded_mscn_feats,
+                subplan_mask=target_mask,
             )
         self.latent_viz_target_loader = self._build_latent_visualization_loader(
             target_ds, "target")
@@ -2717,7 +2734,8 @@ class NN(CardinalityEstimationAlg):
         self.net, self.optimizer = self.init_net(self.trainds[0])
         run_plot_dir = self._prepare_run_plot_dir(kwargs)
         self._ensure_latent_visualization_ready()
-        self._setup_latent_visualization_loaders(target_samples=target_samples)
+        self._setup_latent_visualization_loaders(target_samples=target_samples,
+                target_mask=self._collect_target_subplan_mask(kwargs))
 
         model_size = self.num_parameters()
         print("""Training samples: {}, Model size: {}""".
@@ -3130,6 +3148,7 @@ class NN(CardinalityEstimationAlg):
             self.load_query_together,
             max_num_tables=self.max_num_tables,
             load_padded_mscn_feats=self.load_padded_mscn_feats,
+            subplan_mask=self._collect_target_subplan_mask(kwargs),
         )
         self.target_loader = data.DataLoader(
             self.targetds,
@@ -3139,7 +3158,8 @@ class NN(CardinalityEstimationAlg):
             generator=make_generator(self.train_seed, "target_loader"),
             worker_init_fn=make_worker_init_fn(self.train_seed, "target_loader"),
         )
-        self._setup_latent_visualization_loaders(target_samples=target_samples)
+        self._setup_latent_visualization_loaders(target_samples=target_samples,
+                target_mask=self._collect_target_subplan_mask(kwargs))
 
         model_size = self.num_parameters()
         print(
@@ -3531,7 +3551,8 @@ class NN(CardinalityEstimationAlg):
             )
 
         run_plot_dir = self._prepare_run_plot_dir(kwargs)
-        self._setup_latent_visualization_loaders(target_samples=target_samples)
+        self._setup_latent_visualization_loaders(target_samples=target_samples,
+                target_mask=self._collect_target_subplan_mask(kwargs))
 
         model_size = self.num_parameters()
         print(

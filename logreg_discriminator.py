@@ -188,7 +188,7 @@ def score_pair(name, X_src, src_qid, src_info, X_tgt, tgt_qid, out_dir, seed=0):
 
 def run_logreg_discriminator(source_queries, target_queries, featurizer,
         out_dir, subplan_mask=None, max_num_tables=-1, seed=0,
-        target_subplan_mask=None, baselines=None):
+        target_subplan_mask=None, baselines=None, target_name="target"):
     """
     Returns weights aligned with the MSCN training rows (mean 1), from the
     source vs disc-target pair (files in out_dir).
@@ -201,7 +201,7 @@ def run_logreg_discriminator(source_queries, target_queries, featurizer,
             subplan_mask=subplan_mask, max_num_tables=max_num_tables)
     X_tgt, tgt_qid, _ = pooled_features(target_queries, featurizer,
             subplan_mask=target_subplan_mask, max_num_tables=max_num_tables)
-    w, row = score_pair("target", X_src, src_qid, src_info, X_tgt, tgt_qid,
+    w, row = score_pair(target_name, X_src, src_qid, src_info, X_tgt, tgt_qid,
             out_dir, seed=seed)
 
     rows = [row]
@@ -217,7 +217,8 @@ def run_logreg_discriminator(source_queries, target_queries, featurizer,
     summary = pd.DataFrame(rows)
     summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
     if len(rows) > 1:
-        logger.info("Discriminator summary (target = disc-target pool; others = baselines):\n"
+        logger.info(f"Discriminator summary (first row = {target_name}, the training "
+                "target; others = baselines):\n"
                 + summary[["target", "C", "n_target", "pad_median", "ess_frac_before_clip",
                     "ess_frac_after_clip", "max_over_median_after_clip",
                     "spearman_w_vs_neg_nn_dist"]].round(3).to_string(index=False))

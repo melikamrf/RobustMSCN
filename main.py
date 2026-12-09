@@ -784,77 +784,127 @@ def split_queries_for_discriminator(target_queries, holdout_fraction=0.5, random
     Split target queries at the query level into:
       1. discriminator adaptation target set
       2. held-out target eval set for later MSCN evaluation
+    Returns (disc_idx, heldout_idx): positions into target_queries, so a
+    per-query subplan mask (--eval_csv) can be split along with them.
+    Same split as before for the same random_state.
     """
-    if len(target_queries) < 2 or holdout_fraction <= 0.0:
-        return list(target_queries), []
+    idx = list(range(len(target_queries)))
+    if len(idx) < 2 or holdout_fraction <= 0.0:
+        return idx, []
 
     from sklearn.model_selection import train_test_split
 
-    disc_targetqs, heldout_evalqs = train_test_split(
-        list(target_queries),
+    disc_idx, heldout_idx = train_test_split(
+        idx,
         test_size=holdout_fraction,
         random_state=random_state,
         shuffle=True,
     )
-    return disc_targetqs, heldout_evalqs
+    return disc_idx, heldout_idx
 
 
 def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
         train_seed=DEFAULT_TRAIN_SEED, subplan_mask=None, max_num_tables=-1,
-        out_dir=None, baselines=None):
+        out_dir=None, baselines=None, eval_masks=None):
     """
     Optionally train discriminator and return:
       1. adversarial source weights for training
       2. eval query sets to use for MSCN evaluation
       3. eval query directories aligned with returned eval query sets
-    """
-    disc_weights = None
-    mscn_evalqs = evalqs
-    mscn_eval_qdirs = eval_qdirs
+      4. eval subplan masks aligned with them (None when there are none)
 
+    One eval group is the discriminator's target (--disc_target_group;
+    default eval_unseen when the eval CSV has seen/unseen groups, else the
+    first eval dir). Only that group is split 50/50 by query: one half is
+    the discriminator's target pool, the other is evaluated. With
+    --eval_csv the other groups never touch the discriminator, so they are
+    evaluated in full; masks travel with every split, so only the
+    CSV-selected subplans are ever used. Without masks, the other eval dirs
+    are dropped, as before.
+    """
     if not args.use_discriminator:
         main_logger.info(
             "Discriminator disabled via --use_discriminator=0. "
             "Proceeding with uniform training weights."
         )
-        return disc_weights, mscn_evalqs, mscn_eval_qdirs
+        return None, evalqs, eval_qdirs, eval_masks
 
     if len(evalqs) == 0 or len(evalqs[0]) == 0:
         main_logger.info("Skipping discriminator training because no eval queries were loaded.")
-        return disc_weights, [], []
+        return None, [], [], None
 
-    disc_targetqs, heldout_evalqs = split_queries_for_discriminator(
-        evalqs[0],
+    if eval_masks is not None and args.disc_model == "mlp":
+        raise ValueError("--disc_model mlp ignores subplan masks, so it can't be "
+                "used with --train_csv/--eval_csv; use --disc_model logreg")
+
+    names = [os.path.basename(os.path.normpath(d)) for d in eval_qdirs]
+    target_name = args.disc_target_group or \
+            ("eval_unseen" if "eval_unseen" in names else names[0])
+    if target_name not in names:
+        raise ValueError(f"--disc_target_group {target_name} is not an eval group; "
+                f"have {names}")
+    ti = names.index(target_name)
+    masks = eval_masks if eval_masks is not None else [None] * len(evalqs)
+
+    qs, mask = evalqs[ti], masks[ti]
+    disc_idx, held_idx = split_queries_for_discriminator(
+        qs,
         holdout_fraction=args.disc_holdout_frac,
         random_state=args.random_seed,
     )
     main_logger.info(
-        "Target workload split for discriminator/MSCN eval: "
-        f"{len(disc_targetqs)} queries for discriminator training, "
-        f"{len(heldout_evalqs)} held out for MSCN evaluation"
+        f"Target workload split for discriminator/MSCN eval [{target_name}]: "
+        f"{len(disc_idx)} queries for discriminator training, "
+        f"{len(held_idx)} held out for MSCN evaluation"
     )
-    if len(heldout_evalqs) > 0:
-        mscn_evalqs = [heldout_evalqs]
-        mscn_eval_qdirs = [eval_qdirs[0]]
-    else:
-        mscn_evalqs = []
-        mscn_eval_qdirs = []
+    disc_targetqs = [qs[i] for i in disc_idx]
+    disc_mask = [mask[i] for i in disc_idx] if mask is not None else None
+
+    mscn_evalqs, mscn_eval_qdirs, mscn_eval_masks = [], [], []
+    for gi in range(len(evalqs)):
+        if gi == ti:
+            if held_idx:
+                mscn_evalqs.append([qs[i] for i in held_idx])
+                mscn_eval_qdirs.append(eval_qdirs[gi])
+                mscn_eval_masks.append([mask[i] for i in held_idx] if mask is not None else None)
+        elif eval_masks is not None:
+            # untouched by the discriminator: evaluate the whole group
+            mscn_evalqs.append(evalqs[gi])
+            mscn_eval_qdirs.append(eval_qdirs[gi])
+            mscn_eval_masks.append(eval_masks[gi])
+    mscn_eval_masks = mscn_eval_masks if eval_masks is not None else None
+
+    # --disc_baselines may also name other eval groups (e.g. eval_seen): the
+    # whole group as a diagnostic target, deduped like the target pool
+    baselines = dict(baselines or {})
+    for name in args.disc_baselines.split(","):
+        if name in names and name != target_name:
+            gi = names.index(name)
+            bmask = masks[gi]
+            if args.dedup_disc_target:
+                bmask = _intersect_masks(evalqs[gi], bmask, remove_duplicate_subqueries(
+                        evalqs[gi], split_name=name, allowed_mask=bmask)[0])
+            baselines[name] = (evalqs[gi], bmask)
 
     if args.disc_model == "logreg":
         from logreg_discriminator import run_logreg_discriminator
         main_logger.info("Starting logistic-regression domain discriminator...")
         start_disc_time = time.time()
-        # same within-pool dedup the source gets from --remove_duplicate_subqueries
-        target_mask = remove_duplicate_subqueries(disc_targetqs,
-                split_name="disc_target")[0] if args.dedup_disc_target else None
+        # same within-pool dedup the source gets from --remove_duplicate_subqueries,
+        # restricted to the CSV-selected subplans (disc_mask) when there are any
+        target_mask = disc_mask
+        if args.dedup_disc_target:
+            dedup_mask, _ = remove_duplicate_subqueries(disc_targetqs,
+                    split_name="disc_target", allowed_mask=disc_mask)
+            target_mask = _intersect_masks(disc_targetqs, disc_mask, dedup_mask)
         disc_weights = run_logreg_discriminator(
             trainqs, disc_targetqs, featurizer, out_dir,
             subplan_mask=subplan_mask, max_num_tables=max_num_tables,
             seed=train_seed, target_subplan_mask=target_mask,
-            baselines=baselines,
+            baselines=baselines, target_name=target_name,
         )
         main_logger.info(f"LogReg discriminator done in {time.time() - start_disc_time:.2f} seconds")
-        return disc_weights, mscn_evalqs, mscn_eval_qdirs
+        return disc_weights, mscn_evalqs, mscn_eval_qdirs, mscn_eval_masks
 
     from discriminator import train_discriminator, save_discriminator_outputs
 
@@ -886,7 +936,7 @@ def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
         f"model_state={artifact_paths['model_state']}"
     )
     disc_weights = disc_result["source_density_ratios"]
-    return disc_weights, mscn_evalqs, mscn_eval_qdirs
+    return disc_weights, mscn_evalqs, mscn_eval_qdirs, mscn_eval_masks
 
 def extract_cardinalities(qreps, ests, subplan_mask=None):
     """
@@ -1711,8 +1761,9 @@ def main():
         disc_weights = None
         mscn_evalqs = evalqs
         mscn_eval_qdirs = eval_qdirs
+        mscn_eval_masks = eval_masks
     else:
-        disc_weights, mscn_evalqs, mscn_eval_qdirs = prepare_discriminator_weights(
+        disc_weights, mscn_evalqs, mscn_eval_qdirs, mscn_eval_masks = prepare_discriminator_weights(
             trainqs=trainqs,
             evalqs=evalqs,
             eval_qdirs=eval_qdirs,
@@ -1729,6 +1780,7 @@ def main():
                     {"val": (valqs, val_subplan_mask),
                      "test": (testqs, test_subplan_mask)}.items()
                     if name in args.disc_baselines.split(",")},
+            eval_masks=eval_masks,
         )
 
     if args.load_model is not None:
@@ -1759,6 +1811,7 @@ def main():
                 subplan_mask=train_subplan_mask,
                 val_subplan_mask=val_subplan_mask,
                 test_subplan_mask=test_subplan_mask,
+                eval_subplan_masks=mscn_eval_masks,
             )
         elif use_dann_train:
             if not hasattr(alg, "train_with_dann"):
@@ -1779,6 +1832,7 @@ def main():
                 subplan_mask=train_subplan_mask,
                 val_subplan_mask=val_subplan_mask,
                 test_subplan_mask=test_subplan_mask,
+                eval_subplan_masks=mscn_eval_masks,
             )
         elif use_new_discriminator_train:
             if not hasattr(alg, "train_with_new_discriminator"):
@@ -1799,12 +1853,12 @@ def main():
                 subplan_mask=train_subplan_mask,
                 val_subplan_mask=val_subplan_mask,
                 test_subplan_mask=test_subplan_mask,
+                eval_subplan_masks=mscn_eval_masks,
             )
         else:
-            # eval_masks aligns with evalqs; only pass it through when
-            # mscn_evalqs is still that same list (the discriminator-holdout
-            # path can resample it, which would misalign the masks).
-            train_eval_masks = eval_masks if mscn_evalqs is evalqs else None
+            # aligned with mscn_evalqs, including after the discriminator
+            # holdout split (prepare_discriminator_weights splits the masks too)
+            train_eval_masks = mscn_eval_masks
             alg.train(trainqs, valqs=valqs, testqs=testqs, evalqs = mscn_evalqs,
                     eval_qdirs = mscn_eval_qdirs, featurizer=featurizer,
                     result_dir=args.result_dir,
@@ -1833,6 +1887,7 @@ def main():
                 train_size=args.train_size,
                 subplan_mask=train_subplan_mask,
                 val_subplan_mask=val_subplan_mask,
+                eval_subplan_masks=mscn_eval_masks,
             )
         elif use_dann_train:
             if not hasattr(alg, "train_with_dann"):
@@ -1852,6 +1907,7 @@ def main():
                 train_size=args.train_size,
                 subplan_mask=train_subplan_mask,
                 val_subplan_mask=val_subplan_mask,
+                eval_subplan_masks=mscn_eval_masks,
             )
         elif use_new_discriminator_train:
             if not hasattr(alg, "train_with_new_discriminator"):
@@ -1871,6 +1927,7 @@ def main():
                 train_size=args.train_size,
                 subplan_mask=train_subplan_mask,
                 val_subplan_mask=val_subplan_mask,
+                eval_subplan_masks=mscn_eval_masks,
             )
         else:
             alg.train(trainqs, valqs=valqs, testqs=None, evalqs = mscn_evalqs,
@@ -1879,7 +1936,8 @@ def main():
                     adv_weights=disc_weights, adv_weight_level="dataset",
                     train_size=args.train_size,
                     subplan_mask=train_subplan_mask,
-                    val_subplan_mask=val_subplan_mask)
+                    val_subplan_mask=val_subplan_mask,
+                    eval_subplan_masks=mscn_eval_masks)
 
     if not args.skip_train_eval:
         start_time = time.time()
@@ -1915,13 +1973,10 @@ def main():
             if not eval_dir_name:
                 eval_dir_name = f"eval_{ei}"
 
-            # eval_masks[ei] (from --eval_csv) is only positionally valid
-            # against evalqs itself; if the discriminator holdout path
-            # (prepare_discriminator_weights) resampled it into
-            # heldout_evalqs, mscn_evalqs is no longer evalqs and we can't
-            # line the masks back up, so they're skipped in that case.
-            if mscn_evalqs is evalqs and eval_masks is not None and ei < len(eval_masks):
-                evalq_mask = eval_masks[ei]
+            # --eval_csv masks, aligned with mscn_evalqs (the discriminator
+            # holdout split carries them along with the held-out queries)
+            if mscn_eval_masks is not None and ei < len(mscn_eval_masks):
+                evalq_mask = mscn_eval_masks[ei]
             else:
                 evalq_mask = None
             if args.remove_duplicate_subqueries:
@@ -2049,11 +2104,19 @@ def read_flags():
                  "--remove_duplicate_subqueries). logreg only.")
     parser.add_argument("--disc_baselines", type=str, required=False,
             default="",
-            help="Comma-separated subset of val,test: also run the logreg "
-                 "PAD/ESS/weight diagnostics with that split as the target "
-                 "(no-shift baseline; training still uses the disc-target "
-                 "weights). Written to domain_discriminator/baseline_<split>/ "
-                 "and summary.csv. logreg only.")
+            help="Comma-separated: val, test and/or other eval group names "
+                 "(e.g. eval_seen). Also run the logreg PAD/ESS/weight "
+                 "diagnostics with that split as the target (training still "
+                 "uses the disc-target weights). Written to "
+                 "domain_discriminator/baseline_<name>/ and summary.csv. "
+                 "logreg only.")
+    parser.add_argument("--disc_target_group", type=str, required=False,
+            default=None,
+            help="Eval group the discriminator targets, e.g. eval_unseen or "
+                 "eval_seen (--eval_csv) or an eval dir name. Only this group "
+                 "is split 50/50; with --eval_csv the other groups are "
+                 "evaluated in full. Default: eval_unseen if present, else "
+                 "the first eval dir.")
     parser.add_argument("--disc_epochs", type=int, required=False,
             default=10)
     parser.add_argument("--disc_batch_size", type=int, required=False,
