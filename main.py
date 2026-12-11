@@ -902,6 +902,7 @@ def prepare_discriminator_weights(trainqs, evalqs, eval_qdirs, featurizer,
             subplan_mask=subplan_mask, max_num_tables=max_num_tables,
             seed=train_seed, target_subplan_mask=target_mask,
             baselines=baselines, target_name=target_name,
+            pad_variants=[v for v in args.disc_pad_extra.split(",") if v],
         )
         main_logger.info(f"LogReg discriminator done in {time.time() - start_disc_time:.2f} seconds")
         return disc_weights, mscn_evalqs, mscn_eval_qdirs, mscn_eval_masks
@@ -2110,6 +2111,13 @@ def read_flags():
                  "uses the disc-target weights). Written to "
                  "domain_discriminator/baseline_<name>/ and summary.csv. "
                  "logreg only.")
+    parser.add_argument("--disc_pad_extra", type=str, required=False,
+            default="",
+            help="Comma-separated extra PAD variants, each reported next to "
+                 "the plain PAD: pg (log PostgreSQL estimate), true (log "
+                 "true cardinality), or both joined with + (pg+true), e.g. "
+                 "pg,true,pg+true. PAD only: the training weights always use "
+                 "the plain features. logreg only.")
     parser.add_argument("--disc_target_group", type=str, required=False,
             default=None,
             help="Eval group the discriminator targets, e.g. eval_unseen or "
