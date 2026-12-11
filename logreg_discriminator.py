@@ -108,9 +108,9 @@ def _ess(w):
 
 def _choose_C(X, d, g, seed, n_splits=5, name=None):
     """C from grouped CV, scored by balanced log-loss (calibration matters for
-    p / (1 - p)). Returns (C, {C: mean loss})."""
+    p / (1 - p)). Returns (C, {C: mean loss}, {C: variance of the fold losses})."""
     cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    cv_loss = {}
+    cv_loss, cv_var = {}, {}
     for C in C_GRID:
         losses = []
         for tr, te in cv.split(X, d, g):
@@ -118,9 +118,11 @@ def _choose_C(X, d, g, seed, n_splits=5, name=None):
             losses.append(log_loss(d[te], p, labels=[0, 1],
                     sample_weight=compute_sample_weight("balanced", d[te])))
         cv_loss[C] = float(np.mean(losses))
+        cv_var[C] = float(np.var(losses))
         if name is not None:
-            logger.info(f"[{name}]   C={C:g}: balanced log-loss {cv_loss[C]:.4f}")
-    return min(cv_loss, key=cv_loss.get), cv_loss
+            logger.info(f"[{name}]   C={C:g}: balanced log-loss {cv_loss[C]:.4f} "
+                    f"(var {cv_var[C]:.2e}, std {np.sqrt(cv_var[C]):.4f} over {n_splits} folds)")
+    return min(cv_loss, key=cv_loss.get), cv_loss, cv_var
 
 
 def _pad(X, d, g, seed):
@@ -133,7 +135,7 @@ def _pad(X, d, g, seed):
         for dom in (0, 1):
             q = np.unique(g[d == dom])
             te |= np.isin(g, rng.permutation(q)[: len(q) // 2])
-        C, _ = _choose_C(X[~te], d[~te], g[~te], seed, n_splits=PAD_INNER_FOLDS)
+        C, _, _ = _choose_C(X[~te], d[~te], g[~te], seed, n_splits=PAD_INNER_FOLDS)
         clf = _clf(C).fit(X[~te], d[~te])
         err = 1 - balanced_accuracy_score(d[te], clf.predict(X[te]))
         Cs.append(C)
@@ -163,7 +165,7 @@ def score_pair(name, X_src, src_qid, src_info, X_tgt, tgt_qid, out_dir, seed=0,
             f"({len(np.unique(tgt_qid))} queries), {X.shape[1]} pooled features")
 
     # C for fit A, on all rows (nothing is held out from fit A)
-    C, cv_loss = _choose_C(X, d, g, seed, name=name)
+    C, cv_loss, cv_var = _choose_C(X, d, g, seed, name=name)
     logger.info(f"[{name}] Chosen C={C:g} (fit A)")
 
     pad = {"plain": _pad(X, d, g, seed)}
@@ -193,6 +195,7 @@ def score_pair(name, X_src, src_qid, src_info, X_tgt, tgt_qid, out_dir, seed=0,
     rho, rho_p = spearmanr(w_raw[idx], -dist)
     diag = {
         "C": C, "cv_balanced_log_loss": {str(k): v for k, v in cv_loss.items()},
+        "cv_balanced_log_loss_var": {str(k): v for k, v in cv_var.items()},
         "n_source": len(X_src), "n_target": len(X_tgt), "feature_dim": X.shape[1],
         "fitA_train_balanced_acc": float(balanced_accuracy_score(d, clf.predict(X))),
         "clip_cap_p99": cap,
@@ -227,7 +230,7 @@ def score_pair(name, X_src, src_qid, src_info, X_tgt, tgt_qid, out_dir, seed=0,
         sfx = "" if v == "plain" else "_" + v
         row.update({f"pad_median{sfx}": r["median"], f"pad_min{sfx}": r["min"],
                 f"pad_max{sfx}": r["max"]})
-    row.update({k: v for k, v in diag.items() if k != "cv_balanced_log_loss"})
+    row.update({k: v for k, v in diag.items() if not k.startswith("cv_balanced_log_loss")})
     return w.astype(np.float32), row
 
 
