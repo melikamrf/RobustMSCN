@@ -864,6 +864,8 @@ class NN(CardinalityEstimationAlg):
         if z_source.shape[0] == 0 or z_target.shape[0] == 0:
             return None
 
+        self._last_latent_scale = self._latent_scale_stats(z_source, z_target)
+
         return self.net.compute_mmd(
             z_source,
             z_target,
@@ -871,24 +873,137 @@ class NN(CardinalityEstimationAlg):
             as_float=True,
         )
 
+    def _fixed_subset_loader(self, ds, tag):
+        """Unshuffled loader over a fixed random subset of ds, built once.
+
+        Used for the per-epoch MMD so every epoch compares the same source
+        and target points. The shuffled trainloader gave a different random
+        source sample each epoch (RandomSampler has no set_epoch), and the
+        unshuffled eval loader gave only the first N rows, i.e. the first
+        few queries.
+        """
+        if ds is None or len(ds) == 0:
+            return None
+        cache = getattr(self, "_mmd_fixed_loaders", None)
+        if cache is None:
+            cache = {}
+            self._mmd_fixed_loaders = cache
+        if tag not in cache:
+            max_points = self._latent_mmd_sample_limit()
+            rng = make_numpy_generator(self.train_seed, "latent_mmd_" + tag)
+            idxs = rng.permutation(len(ds))[:max_points].tolist()
+            batch_size = 1 if self.load_query_together else self.mb_size
+            cache[tag] = data.DataLoader(
+                data.Subset(ds, idxs),
+                batch_size=batch_size,
+                shuffle=False,
+                collate_fn=self.collate_fn,
+            )
+        return cache[tag]
+
+    @staticmethod
+    def _latent_scale_stats(z_source, z_target, max_pairs_points=1000):
+        """Scale of the latent, to read next to MMD.
+
+        The MMD kernels have fixed bandwidths, so MMD falls toward 0 when the
+        whole latent shrinks (all kernels -> 1) or spreads out (all -> 0),
+        even if source and target are no closer. These numbers show which.
+          norm_*: mean per-sample L2 norm ||z|| = sqrt(sum_i z_i^2)
+          median_dist_*: median pairwise Euclidean distance (what the kernel
+            sees), on up to max_pairs_points points per side.
+        """
+        zs = torch.as_tensor(z_source).float()
+        zt = torch.as_tensor(z_target).float()
+        stats = {
+            "norm_source": zs.norm(dim=1).mean().item(),
+            "norm_target": zt.norm(dim=1).mean().item(),
+        }
+        zs_sub = zs[:max_pairs_points]
+        zt_sub = zt[:max_pairs_points]
+
+        def _median_offdiag(a, b, same):
+            d = torch.cdist(a, b)
+            if same:
+                mask = ~torch.eye(d.shape[0], dtype=torch.bool, device=d.device)
+                d = d[mask]
+            return d.median().item() if d.numel() > 0 else float("nan")
+
+        stats["median_dist_source"] = _median_offdiag(zs_sub, zs_sub, True)
+        stats["median_dist_target"] = _median_offdiag(zt_sub, zt_sub, True)
+        stats["median_dist_cross"] = _median_offdiag(zs_sub, zt_sub, False)
+        return stats
+
+    def save_input_coverage(self, datasets, out_path):
+        """Per-column nonzero counts of the model inputs, per domain.
+
+        For each input tensor (table -> sample_mlps.0, pred -> predicate_mlps.0,
+        join -> join_mlps.0, flow) saves, for every feature column, how many
+        set elements across the whole dataset have a nonzero value there.
+        Columns with source count 0 and target count > 0 are inputs that only
+        the target ever uses: their first-layer weights get no regression
+        gradient, only the adversarial one. scripts/compare_first_layer.py reads
+        this file.
+
+        Uses fresh unshuffled loaders so it does not consume the training
+        shuffle RNG (a run with and without the dump trains identically).
+        """
+        counts = {}
+        batch_size = 1 if self.load_query_together else self.mb_size
+        for name, ds in datasets.items():
+            if ds is None or len(ds) == 0:
+                continue
+            loader = data.DataLoader(ds, batch_size=batch_size, shuffle=False,
+                                     collate_fn=self.collate_fn)
+            num_subplans = 0
+            for xbatch, _, _ in loader:
+                if not isinstance(xbatch, dict):
+                    continue
+                for key in ("table", "pred", "join", "flow"):
+                    x = xbatch.get(key)
+                    if x is None or not torch.is_tensor(x) or x.dim() == 0:
+                        continue
+                    nz = (x != 0).reshape(-1, x.shape[-1]).sum(dim=0)
+                    ckey = "{}_{}".format(name, key)
+                    c = nz.detach().cpu().numpy().astype(np.int64)
+                    counts[ckey] = counts[ckey] + c if ckey in counts else c
+                num_subplans += int(xbatch["flow"].shape[0]) if "flow" in xbatch else 0
+            counts["{}_num_subplans".format(name)] = np.array(num_subplans)
+
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        np.savez(out_path, **counts)
+        print("Saved input coverage to: {}".format(out_path))
+        for key in ("table", "pred", "join", "flow"):
+            s = counts.get("source_" + key)
+            t = counts.get("target_" + key)
+            if s is None or t is None:
+                continue
+            print("  {}: {} columns, {} used by source, {} used only by target".format(
+                key, len(s), int((s > 0).sum()), int(((s == 0) & (t > 0)).sum())))
+        return counts
+
     def compute_eval_latent_mmds(self, source_loader=None):
         if source_loader is None:
-            source_loader = getattr(self, "trainloader", None)
+            source_loader = self._fixed_subset_loader(
+                getattr(self, "trainds", None), "source")
         if source_loader is None:
             return {}
 
         eval_mmds = {}
+        self.latest_latent_scale = {}
         for eval_name, eval_ds in self.eval_ds.items():
-            target_loader = self._build_eval_dataset_loader(eval_ds)
+            target_loader = self._fixed_subset_loader(eval_ds, "eval_" + eval_name)
             if target_loader is None:
                 continue
 
+            self._last_latent_scale = None
             latent_mmd = self.compute_latent_mmd(
                 source_loader=source_loader,
                 target_loader=target_loader,
             )
             if latent_mmd is not None:
                 eval_mmds[eval_name] = latent_mmd
+                if self._last_latent_scale is not None:
+                    self.latest_latent_scale[eval_name] = self._last_latent_scale
 
         return eval_mmds
 
@@ -3150,14 +3265,32 @@ class NN(CardinalityEstimationAlg):
             load_padded_mscn_feats=self.load_padded_mscn_feats,
             subplan_mask=self._collect_target_subplan_mask(kwargs),
         )
-        self.target_loader = data.DataLoader(
-            self.targetds,
-            batch_size=self.mb_size,
-            shuffle=True,
-            collate_fn=self.collate_fn,
-            generator=make_generator(self.train_seed, "target_loader"),
-            worker_init_fn=make_worker_init_fn(self.train_seed, "target_loader"),
-        )
+        if getattr(self, "target_sample_with_replacement", 0):
+            # Draw target batches with replacement, as many target items per
+            # epoch as there are source items, so target batches are always
+            # full and source batches are never trimmed to match a short
+            # final target batch. Matters only when the target set is small.
+            self.target_loader = data.DataLoader(
+                self.targetds,
+                batch_size=self.mb_size,
+                sampler=data.RandomSampler(
+                    self.targetds,
+                    replacement=True,
+                    num_samples=len(self.trainds),
+                    generator=make_generator(self.train_seed, "target_loader"),
+                ),
+                collate_fn=self.collate_fn,
+                worker_init_fn=make_worker_init_fn(self.train_seed, "target_loader"),
+            )
+        else:
+            self.target_loader = data.DataLoader(
+                self.targetds,
+                batch_size=self.mb_size,
+                shuffle=True,
+                collate_fn=self.collate_fn,
+                generator=make_generator(self.train_seed, "target_loader"),
+                worker_init_fn=make_worker_init_fn(self.train_seed, "target_loader"),
+            )
         self._setup_latent_visualization_loaders(target_samples=target_samples,
                 target_mask=self._collect_target_subplan_mask(kwargs))
 
@@ -3172,10 +3305,18 @@ class NN(CardinalityEstimationAlg):
             total_epochs = 1000
         else:
             total_epochs = self.max_epochs
+        # The DANN lambda schedule reads this instead of max_epochs (-1 breaks it).
+        self._dann_total_epochs = total_epochs
 
         if self.early_stopping:
             eplosses = []
             pct_chngs = []
+
+        if getattr(self, "dump_input_coverage", 0):
+            self.save_input_coverage(
+                {"source": self.trainds, "target": self.targetds},
+                os.path.join(run_plot_dir, "input_coverage.npz"),
+            )
 
         train_epoch_fn = getattr(
             self, "_adversarial_epoch_train_fn", self.train_one_epoch_with_new_discriminator
@@ -3221,6 +3362,32 @@ class NN(CardinalityEstimationAlg):
                             self._format_eval_latent_mmds(eval_latent_mmds),
                         )
                     )
+                # Latent scale next to each MMD (flat keys so they land in the CSV).
+                for eval_name, sc in getattr(self, "latest_latent_scale", {}).items():
+                    for k, v in sc.items():
+                        epoch_metrics["latent_{}_{}".format(k, eval_name)] = v
+                    print(
+                        "Epoch {} latent_scale[{}]: norm src={:.4f} tgt={:.4f}, "
+                        "median dist src={:.4f} tgt={:.4f} cross={:.4f}".format(
+                            self.epoch, eval_name,
+                            sc["norm_source"], sc["norm_target"],
+                            sc["median_dist_source"], sc["median_dist_target"],
+                            sc["median_dist_cross"],
+                        )
+                    )
+
+            if "dann_lambda" in epoch_metrics and self.epoch % 2 == 0:
+                print(
+                    "Epoch {} dann: lambda={:.4f}, z_norm src={:.4f} tgt={:.4f}, "
+                    "dead_dims src={:.3f} tgt={:.3f}".format(
+                        self.epoch,
+                        epoch_metrics["dann_lambda"],
+                        epoch_metrics["z_norm_source"],
+                        epoch_metrics["z_norm_target"],
+                        epoch_metrics["dead_dims_source"],
+                        epoch_metrics["dead_dims_target"],
+                    )
+                )
 
             self._maybe_save_latent_visualization(run_plot_dir)
 

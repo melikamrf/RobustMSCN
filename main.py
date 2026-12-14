@@ -1763,6 +1763,17 @@ def main():
         mscn_evalqs = evalqs
         mscn_eval_qdirs = eval_qdirs
         mscn_eval_masks = eval_masks
+        # The in-model adversary (DANN etc.) aligns against the eval groups,
+        # so --dedup_disc_target dedups them here, before training, as the
+        # logreg path does for its target. Without it, directory workloads
+        # (eval_masks None) were only deduped at final scoring.
+        if args.dedup_disc_target:
+            group_masks = eval_masks if eval_masks is not None else [None] * len(evalqs)
+            mscn_eval_masks = [
+                _intersect_masks(eq, m, remove_duplicate_subqueries(
+                    eq, split_name="adv_target_" + os.path.basename(os.path.normpath(str(name))),
+                    allowed_mask=m)[0])
+                for eq, m, name in zip(evalqs, group_masks, eval_qdirs)]
     else:
         disc_weights, mscn_evalqs, mscn_eval_qdirs, mscn_eval_masks = prepare_discriminator_weights(
             trainqs=trainqs,

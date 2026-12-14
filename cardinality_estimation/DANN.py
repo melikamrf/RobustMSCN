@@ -54,8 +54,24 @@ def train_one_epoch_dann(self, target_loader):
 
     target_iter = iter(target_loader)
     num_batches = len(self.trainloader)
-    max_epochs = getattr(self, "max_epochs", 100)
+    # The schedule needs the real number of epochs. With max_epochs = -1 the
+    # loop runs 1000 epochs; using -1 here would make p (and lambda) negative,
+    # which flips the GRL so the encoder *helps* the discriminator.
+    max_epochs = getattr(self, "_dann_total_epochs", None) or \
+        getattr(self, "max_epochs", 100)
+    if max_epochs is None or max_epochs <= 0:
+        raise ValueError(
+            "DANN lambda schedule needs a positive epoch count, got {}".format(
+                max_epochs))
+    # Scales the whole schedule: lambda goes 0 -> dann_lambda_max.
+    # dann_lambda_max = 0 is the control run: identical code path, the
+    # discriminator still trains, but the encoder gets no adversarial gradient.
+    lambda_max = float(getattr(self, "dann_lambda_max", 1.0))
     lambda_p = 0.0
+    z_norms_source = []
+    z_norms_target = []
+    dead_dims_source = []
+    dead_dims_target = []
 
     for batch_idx, (xbatch_source, ybatch_source, info_source) in \
             enumerate(self.trainloader):
@@ -93,7 +109,7 @@ def train_one_epoch_dann(self, target_loader):
         # amplifying it as training stabilises.
         p = (self.epoch * num_batches + batch_idx) / \
             float(max_epochs * num_batches)
-        lambda_p = 2.0 / (1.0 + math.exp(-10.0 * p)) - 1.0
+        lambda_p = lambda_max * (2.0 / (1.0 + math.exp(-10.0 * p)) - 1.0)
 
         # ── Single unified forward + backward pass ─────────────────────────
         self.opt_regression.zero_grad()
@@ -177,6 +193,19 @@ def train_one_epoch_dann(self, target_loader):
             # Fool accuracy: fraction of target samples classified as source.
             fool_acc = (pred_target_disc >= 0.5).float().mean().item()
 
+            # Latent scale: mean per-sample L2 norm ||z|| = sqrt(sum_i z_i^2),
+            # and the fraction of latent dims that are exactly 0 for every
+            # sample in the batch (dead dims). A shrinking norm or a growing
+            # dead fraction means MMD can fall without real alignment.
+            zs = z_source.detach()
+            zt = z_target.detach()
+            z_norms_source.append(zs.norm(dim=1).mean().item())
+            z_norms_target.append(zt.norm(dim=1).mean().item())
+            dead_dims_source.append(
+                (zs.abs().amax(dim=0) == 0).float().mean().item())
+            dead_dims_target.append(
+                (zt.abs().amax(dim=0) == 0).float().mean().item())
+
         reg_losses.append(loss_reg.item())
         disc_losses.append(loss_d.item())
         disc_grad_norms.append(disc_grad_norm)
@@ -197,6 +226,12 @@ def train_one_epoch_dann(self, target_loader):
         "disc_acc_source":float(np.mean(disc_acc_source)) if disc_acc_source else 0.0,
         "disc_acc_target":float(np.mean(disc_acc_target)) if disc_acc_target else 0.0,
         "gen_fool_acc":   float(np.mean(gen_fool_accs)) if gen_fool_accs else 0.0,
+        # lambda at the end of the epoch (after dann_lambda_max scaling)
+        "dann_lambda":    float(lambda_p),
+        "z_norm_source":  float(np.mean(z_norms_source)) if z_norms_source else 0.0,
+        "z_norm_target":  float(np.mean(z_norms_target)) if z_norms_target else 0.0,
+        "dead_dims_source": float(np.mean(dead_dims_source)) if dead_dims_source else 0.0,
+        "dead_dims_target": float(np.mean(dead_dims_target)) if dead_dims_target else 0.0,
         "epoch_seconds":  round(time.time() - start, 2),
         "lambda_p":       round(lambda_p, 4),
     }
